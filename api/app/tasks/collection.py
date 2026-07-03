@@ -37,6 +37,9 @@ async def run_collection(db: AsyncSession, run_id: str) -> None:
         from app.connectors.semantic_scholar import SemanticScholarConnector
         from app.connectors.lens import LensConnector
         from app.connectors.web import WebScraperConnector, _parse_urls
+        from app.connectors.crossref import CrossrefConnector
+        from app.connectors.arxiv import ArxivConnector
+        from app.connectors.europe_pmc import EuropePMCConnector
         from app.tasks.collection_helpers import (
             _build_search_query,
             _compute_checksum,
@@ -84,6 +87,12 @@ async def run_collection(db: AsyncSession, run_id: str) -> None:
             urls = _parse_urls(strategy.scrape_urls)
             if not urls:
                 raise ValueError("No URLs configured")
+        elif run.source_name == "crossref":
+            connector = CrossrefConnector()
+        elif run.source_name == "arxiv":
+            connector = ArxivConnector()
+        elif run.source_name == "europe_pmc":
+            connector = EuropePMCConnector()
         else:
             raise ValueError(f"Unsupported source: {run.source_name}")
 
