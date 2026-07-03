@@ -14,6 +14,7 @@ from app.ai.prompts import (
     OPPORTUNITY_DETECTION_SYSTEM,
     DOCUMENT_CLASSIFICATION_SYSTEM,
     GRAPH_ENRICHMENT_SYSTEM,
+    GRAPH_EXTRACTION_SYSTEM,
 )
 from app.ai.schemas import (
     SearchStrategyOutput,
@@ -22,6 +23,7 @@ from app.ai.schemas import (
     ActorList,
     OpportunityList,
     GraphEnrichment,
+    GraphEntityExtraction,
 )
 
 logger = get_logger(__name__)
@@ -145,6 +147,21 @@ class AnalysisService:
             user=user,
             response_model=GraphEnrichment,
         )
+        return result
+
+    # ── Graph Entity Extraction ──────────────────────────────
+
+    async def extract_graph_entities(self, title: str, abstract: str) -> GraphEntityExtraction:
+        """Extract knowledge-graph entities from a document title and abstract."""
+        if not abstract or not abstract.strip():
+            return GraphEntityExtraction(entities=[])
+        user = f"Título: {title}\n\nResumen:\n{abstract[:6000]}"
+        result = await self._get_client().structured(
+            system=GRAPH_EXTRACTION_SYSTEM,
+            user=user,
+            response_model=GraphEntityExtraction,
+        )
+        logger.info("ai_graph_entities_extracted", title=title[:80], count=len(result.entities))
         return result
 
     # ── Bulk Analysis Pipeline ────────────────────────────────
