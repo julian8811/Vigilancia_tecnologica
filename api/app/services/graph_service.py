@@ -383,7 +383,7 @@ class GraphService:
     async def _import_document_nodes(self, run_id: uuid.UUID) -> int:
         """Import source documents as 'paper' nodes in the graph."""
         from app.models.document import Document
-        from app.models.graph_run import GraphRun as GraphRunModel
+        from app.models.graph import GraphRun as GraphRunModel
         from sqlalchemy import select
 
         run = await self.db.execute(
