@@ -87,7 +87,7 @@ def upgrade() -> None:
         sa.Column("keywords_es", sa.Text, nullable=True),
         sa.Column("synonyms", sa.Text, nullable=True),
         sa.Column("excluded_terms", sa.Text, nullable=True),
-        sa.Column("sources_selected", sa.String(255), nullable=True, comment="openalex | semantic_scholar | lens | web"),
+        sa.Column("sources_selected", sa.String(255), nullable=True, comment="openalex | semantic_scholar | lens | web | crossref | arxiv | europe_pmc"),
         sa.Column("boolean_queries", sa.Text, nullable=True),
         sa.Column("generated_by_ai", sa.Boolean(), default=False, nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),

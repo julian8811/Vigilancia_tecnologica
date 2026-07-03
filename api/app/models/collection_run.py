@@ -29,7 +29,7 @@ class CollectionRun(Base):
     )
     source_name: Mapped[str] = mapped_column(
         String(50), nullable=False,
-        comment="openalex | semantic_scholar | lens | web",
+        comment="openalex | semantic_scholar | lens | web | crossref | arxiv | europe_pmc",
     )
     status: Mapped[str] = mapped_column(
         String(20), default="pending", nullable=False,

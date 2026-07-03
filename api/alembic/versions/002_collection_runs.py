@@ -29,9 +29,10 @@ def upgrade() -> None:
             sa.String(50),
             server_default="manual_upload",
             nullable=False,
-            comment="manual_upload | openalex | semantic_scholar | lens | web",
+            comment="manual_upload | openalex | semantic_scholar | lens | web | crossref | arxiv | europe_pmc",
         ),
     )
+    # NOTE: column is String(50), not PG ENUM — no ALTER TYPE needed
     op.create_index(
         "ix_documents_source_lookup",
         "documents",
@@ -43,7 +44,7 @@ def upgrade() -> None:
         "collection_runs",
         sa.Column("id", UUID(as_uuid=True), primary_key=True, server_default=sa.text("gen_random_uuid()")),
         sa.Column("project_id", UUID(as_uuid=True), sa.ForeignKey("surveillance_projects.id", ondelete="CASCADE"), nullable=False, index=True),
-        sa.Column("source_name", sa.String(50), nullable=False, comment="openalex | semantic_scholar | lens | web"),
+        sa.Column("source_name", sa.String(50), nullable=False, comment="openalex | semantic_scholar | lens | web | crossref | arxiv | europe_pmc"),
         sa.Column("status", sa.String(20), server_default="pending", nullable=False, comment="pending | running | completed | failed"),
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),

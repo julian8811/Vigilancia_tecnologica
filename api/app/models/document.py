@@ -36,7 +36,7 @@ class Document(Base):
     source_id: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="External ID from OpenAlex / Semantic Scholar / Lens")
     source_name: Mapped[str] = mapped_column(
         String(50), server_default="manual_upload", nullable=False,
-        comment="manual_upload | openalex | semantic_scholar | lens | web",
+        comment="manual_upload | openalex | semantic_scholar | lens | web | crossref | arxiv | europe_pmc",
     )
     abstract: Mapped[str | None] = mapped_column(Text, nullable=True)
     authors: Mapped[list | None] = mapped_column(JSONB, nullable=True, default=list, comment="List of author strings")

@@ -21,3 +21,6 @@ class SourceName(StrEnum):
     semantic_scholar = "semantic_scholar"
     lens = "lens"
     web = "web"
+    crossref = "crossref"
+    arxiv = "arxiv"
+    europe_pmc = "europe_pmc"
