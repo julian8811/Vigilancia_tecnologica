@@ -97,6 +97,21 @@ class DocumentClassification(BaseModel):
     topics: list[str] = Field(description="Main topics discussed")
 
 
+# ── Graph Entity Extraction ───────────────────────────────
+
+class GraphEntity(BaseModel):
+    name: str = Field(description="Entity name")
+    entity_type: str = Field(
+        description="technology | method | concept | application | material | tool | author | institution | organization"
+    )
+    description: str = Field(description="Brief description")
+    evidence: str = Field(description="Textual evidence from the document")
+
+
+class GraphEntityExtraction(BaseModel):
+    entities: list[GraphEntity]
+
+
 # ── Graph Node Enrichment ──────────────────────────────────
 
 class GraphEnrichment(BaseModel):
