@@ -72,7 +72,7 @@ class GraphNode(Base):
     )
     external_node_id: Mapped[str] = mapped_column(
         String(255), nullable=False,
-        comment="Node ID from the Graphify graph.json output",
+        comment="Unique entity identifier (e.g. 'entity_technology_name' or 'doc_{uuid}')",
     )
     label: Mapped[str] = mapped_column(String(500), nullable=False)
     node_type: Mapped[str | None] = mapped_column(
