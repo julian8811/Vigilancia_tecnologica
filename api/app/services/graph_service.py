@@ -601,6 +601,8 @@ class GraphService:
                 imported += 1
 
         return imported
+
+    async def get_run(self, run_id: uuid.UUID) -> GraphRun:
         """Fetch a graph run by ID (no org check — caller must verify)."""
         run = await self.run_repo.get(run_id)
         if run is None:
