@@ -43,7 +43,7 @@ class SearchPreviewRequest(BaseModel):
     query: str
     source: str = "openalex"
     project_id: str | None = None
-    limit: int = 20
+    limit: int = 200
 
 
 class SearchResultItem(BaseModel):
@@ -107,137 +107,121 @@ async def search_preview(
 
     Supported *source* values: ``openalex``, ``semantic_scholar``, ``lens``.
     """
+    import asyncio
     import httpx
 
-    if request.source not in _SEARCH_SOURCES:
+    # "all" searches every source; otherwise validate the single source
+    sources = sorted(_SEARCH_SOURCES) if request.source == "all" else [request.source]
+    if request.source != "all" and request.source not in _SEARCH_SOURCES:
         raise SearchError(
             400,
             f"Fuente desconocida: '{request.source}'. "
-            f"Usá una de: {', '.join(sorted(_SEARCH_SOURCES))}.",
+            f"Usá una de: {', '.join(sorted(_SEARCH_SOURCES))} o 'all'.",
         )
 
-    results: list[SearchResultItem] = []
+    # ── Single-source dispatch helper ──────────────────────────
 
-    try:
-        if request.source == "openalex":
-            from app.connectors.openalex import OpenAlexConnector
+    async def _search_one(source: str) -> list[SearchResultItem]:
+        """Search a single source and return results. Errors are logged
+        and re-raised as SearchError so the caller can decide handling."""
+        items: list[SearchResultItem] = []
+        try:
+            if source == "openalex":
+                from app.connectors.openalex import OpenAlexConnector
+                connector = OpenAlexConnector(timeout=30.0)
+                try:
+                    async for doc in connector.fetch(request.query, max_results=request.limit):
+                        items.append(_connector_result_to_item(doc, "openalex"))
+                finally:
+                    await connector.close()
 
-            connector = OpenAlexConnector(timeout=30.0)
-            try:
-                async for doc in connector.fetch(request.query, max_results=request.limit):
-                    results.append(_connector_result_to_item(doc, "openalex"))
-            finally:
-                await connector.close()
-
-        elif request.source == "semantic_scholar":
-            from app.connectors.semantic_scholar import SemanticScholarConnector
-
-            connector = SemanticScholarConnector(
-                api_key=settings.SEMANTIC_SCHOLAR_API_KEY or None,
-                timeout=30.0,
-            )
-            try:
-                async for doc in connector.fetch(request.query, max_results=request.limit):
-                    results.append(_connector_result_to_item(doc, "semantic_scholar"))
-            finally:
-                await connector.close()
-
-        elif request.source == "lens":
-            if not settings.LENS_API_TOKEN:
-                raise SearchError(
-                    503,
-                    "Lens.org no está configurado. "
-                    "Agregá LENS_API_TOKEN en las variables de entorno del servicio Render. "
-                    "Más info: https://docs.lens.org/",
+            elif source == "semantic_scholar":
+                from app.connectors.semantic_scholar import SemanticScholarConnector
+                connector = SemanticScholarConnector(
+                    api_key=settings.SEMANTIC_SCHOLAR_API_KEY or None,
+                    timeout=30.0,
                 )
+                try:
+                    async for doc in connector.fetch(request.query, max_results=request.limit):
+                        items.append(_connector_result_to_item(doc, "semantic_scholar"))
+                finally:
+                    await connector.close()
 
-            from app.connectors.lens import LensConnector
+            elif source == "lens":
+                if not settings.LENS_API_TOKEN:
+                    raise SearchError(
+                        503,
+                        "Lens.org no está configurado. "
+                        "Agregá LENS_API_TOKEN en las variables de entorno del servicio Render. "
+                        "Más info: https://docs.lens.org/",
+                    )
+                from app.connectors.lens import LensConnector
+                connector = LensConnector(api_token=settings.LENS_API_TOKEN, timeout=60.0)
+                try:
+                    async for doc in connector.fetch(request.query, max_results=request.limit):
+                        items.append(_connector_result_to_item(doc, "lens"))
+                finally:
+                    await connector.close()
 
-            connector = LensConnector(
-                api_token=settings.LENS_API_TOKEN,
-                timeout=60.0,
-            )
-            try:
-                async for doc in connector.fetch(request.query, max_results=request.limit):
-                    results.append(_connector_result_to_item(doc, "lens"))
-            finally:
-                await connector.close()
+            elif source == "crossref":
+                from app.connectors.crossref import CrossrefConnector
+                connector = CrossrefConnector(timeout=30.0)
+                try:
+                    async for doc in connector.fetch(request.query, max_results=request.limit):
+                        items.append(_connector_result_to_item(doc, "crossref"))
+                finally:
+                    await connector.close()
 
-        elif request.source == "crossref":
-            from app.connectors.crossref import CrossrefConnector
+            elif source == "arxiv":
+                from app.connectors.arxiv import ArxivConnector
+                connector = ArxivConnector(timeout=45.0)
+                try:
+                    async for doc in connector.fetch(request.query, max_results=request.limit):
+                        items.append(_connector_result_to_item(doc, "arxiv"))
+                finally:
+                    await connector.close()
 
-            connector = CrossrefConnector(timeout=30.0)
-            try:
-                async for doc in connector.fetch(request.query, max_results=request.limit):
-                    results.append(_connector_result_to_item(doc, "crossref"))
-            finally:
-                await connector.close()
+            elif source == "europe_pmc":
+                from app.connectors.europe_pmc import EuropePMCConnector
+                connector = EuropePMCConnector(timeout=30.0)
+                try:
+                    async for doc in connector.fetch(request.query, max_results=request.limit):
+                        items.append(_connector_result_to_item(doc, "europe_pmc"))
+                finally:
+                    await connector.close()
 
-        elif request.source == "arxiv":
-            from app.connectors.arxiv import ArxivConnector
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            if status == 429:
+                raise SearchError(502, f"{source} nos está frenando por exceso de consultas (HTTP 429). Esperá unos segundos y volvé a intentar.")
+            if status in (503, 504):
+                raise SearchError(502, f"{source} no está respondiendo (HTTP {status}). Puede ser una caída temporal del servicio externo.")
+            raise SearchError(502, f"Error al consultar {source} (HTTP {status}).")
+        except httpx.TimeoutException:
+            raise SearchError(502, f"{source} tardó demasiado en responder. Probá con una consulta más corta o con otra fuente.")
+        except httpx.ConnectError:
+            raise SearchError(502, f"No se pudo conectar a {source}. Verificá tu conexión o intentá más tarde.")
+        except SearchError:
+            raise
+        except Exception as exc:
+            logger.exception("search_source_error", source=source)
+            raise SearchError(500, f"Error inesperado al consultar {source}: {exc}")
 
-            connector = ArxivConnector(timeout=45.0)
-            try:
-                async for doc in connector.fetch(request.query, max_results=request.limit):
-                    results.append(_connector_result_to_item(doc, "arxiv"))
-            finally:
-                await connector.close()
+        return items
 
-        elif request.source == "europe_pmc":
-            from app.connectors.europe_pmc import EuropePMCConnector
+    # ── Execute ────────────────────────────────────────────────
 
-            connector = EuropePMCConnector(timeout=30.0)
-            try:
-                async for doc in connector.fetch(request.query, max_results=request.limit):
-                    results.append(_connector_result_to_item(doc, "europe_pmc"))
-            finally:
-                await connector.close()
-
-    except httpx.HTTPStatusError as exc:
-        status = exc.response.status_code
-        source = request.source
-
-        if status == 429:
-            raise SearchError(
-                502,
-                f"{source} nos está frenando por exceso de consultas (HTTP 429). "
-                "Esperá unos segundos y volvé a intentar.",
-            )
-        if status in (503, 504):
-            raise SearchError(
-                502,
-                f"{source} no está respondiendo (HTTP {status}). "
-                "Puede ser una caída temporal del servicio externo.",
-            )
-        raise SearchError(
-            502,
-            f"Error al consultar {source} (HTTP {status}). "
-            "El servicio externo devolvió un error inesperado.",
-        )
-
-    except httpx.TimeoutException:
-        raise SearchError(
-            502,
-            f"{request.source} tardó demasiado en responder. "
-            "Probá con una consulta más corta o con otra fuente.",
-        )
-
-    except httpx.ConnectError:
-        raise SearchError(
-            502,
-            f"No se pudo conectar a {request.source}. "
-            "Verificá tu conexión o intentá más tarde.",
-        )
-
-    except SearchError:
-        raise
-
-    except Exception as exc:
-        logger.exception("search_preview_unexpected_error", source=request.source)
-        raise SearchError(
-            500,
-            f"Error inesperado al consultar {request.source}: {exc}",
-        )
+    if request.source == "all":
+        tasks = [_search_one(s) for s in sources]
+        results_per_source = await asyncio.gather(*tasks, return_exceptions=True)
+        results: list[SearchResultItem] = []
+        for src, res in zip(sources, results_per_source):
+            if isinstance(res, Exception):
+                logger.warning("search_source_failed", source=src, error=str(res))
+                continue
+            results.extend(res)
+    else:
+        results = await _search_one(request.source)
 
     logger.info("search_preview_completed", source=request.source, total=len(results))
     return SearchPreviewResponse(

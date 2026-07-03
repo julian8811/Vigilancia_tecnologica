@@ -151,6 +151,7 @@ export default function SearchPage() {
                 <SelectValue placeholder="Source" />
               </SelectTrigger>
               <SelectContent>
+                <SelectItem value="all">Todas las fuentes</SelectItem>
                 <SelectItem value="openalex">OpenAlex</SelectItem>
                 <SelectItem value="crossref">Crossref</SelectItem>
                 <SelectItem value="semantic_scholar">Semantic Scholar</SelectItem>
