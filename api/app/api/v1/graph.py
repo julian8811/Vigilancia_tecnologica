@@ -41,9 +41,15 @@ async def generate_graph(
     db: AsyncSession = Depends(get_db),
     _: User = Depends(verify_project_org),
 ) -> GraphGenerateResponse:
-    """Trigger knowledge-graph generation via Graphify. Analyst+."""
+    """Trigger knowledge-graph generation via AI entity extraction. Analyst+."""
     service = _get_service(db)
-    return await service.generate(project_id, current_user.organization_id)
+    try:
+        return await service.generate(project_id, current_user.organization_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("graph_generate_failed", project_id=str(project_id), error=str(exc))
+        raise HTTPException(status_code=500, detail=f"Error al generar grafo: {exc}")
 
 
 @router.get("/latest", response_model=GraphRunResponse | None)
