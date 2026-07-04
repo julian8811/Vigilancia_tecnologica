@@ -54,20 +54,23 @@ class GraphService:
         self.project_repo = ProjectRepository(db)
 
     async def generate(self, project_id: uuid.UUID, org_id: uuid.UUID) -> GraphGenerateResponse:
-        """Start async graph generation. Returns immediately with run_id."""
+        """Generate knowledge graph using AI entity extraction."""
         project = await self.project_repo.get_with_org_check(project_id, org_id)
         if project is None:
             raise HTTPException(status_code=404, detail="Proyecto no encontrado")
 
+        # 1. Load documents with abstracts (limit to 30 for timeout safety)
         from app.models.document import Document
         from sqlalchemy import select
         docs_result = await self.db.execute(
-            select(Document).where(Document.project_id == project_id).where(Document.abstract.isnot(None)).limit(200)
+            select(Document).where(Document.project_id == project_id).where(Document.abstract.isnot(None)).limit(30)
         )
         docs = list(docs_result.scalars().all())
+
         if not docs:
             raise HTTPException(status_code=400, detail="No hay documentos con resúmenes disponibles")
 
+        # 2. Create GraphRun record
         run = GraphRun(
             project_id=project_id,
             status="running",
@@ -78,228 +81,193 @@ class GraphService:
         await self.db.refresh(run)
         run_id = run.id
 
-        # Launch background task (non-blocking)
-        _background_task = asyncio.create_task(
-            self._generate_background(run_id, project_id)
-        )
+        # 3. Import document nodes
+        papers_imported = await self._import_document_nodes_sync(run_id)
 
-        return GraphGenerateResponse(
-            message="Generación de grafo iniciada en segundo plano",
-            run_id=run_id,
-            status="running",
-        )
+        # 4. Extract entities via AI for each document (concurrent with semaphore)
+        ai_service = AnalysisService()
+        semaphore = asyncio.Semaphore(5)
 
-    async def _generate_background(self, run_id: uuid.UUID, project_id: uuid.UUID) -> None:
-        """Process graph generation in the background."""
-        from app.db.session import async_session_factory
-        from app.models.document import Document
-        from sqlalchemy import select
-
-        async with async_session_factory() as db:
-            try:
-                run = await db.get(GraphRun, run_id)
-                if run is None:
-                    return
-
-                docs_result = await db.execute(
-                    select(Document).where(Document.project_id == project_id).where(Document.abstract.isnot(None)).limit(200)
-                )
-                docs = list(docs_result.scalars().all())
-                if not docs:
-                    run.status = "failed"
-                    run.error_message = "No hay documentos con resúmenes disponibles"
-                    run.finished_at = datetime.now(UTC)
-                    await db.flush()
-                    return
-
-                # Import document nodes
-                papers_imported = await self._import_document_nodes_background(db, run_id)
-
-                # Extract entities via AI (concurrent with semaphore)
-                ai_service = AnalysisService()
-                semaphore = asyncio.Semaphore(5)
-
-                async def extract_entities(doc: Document) -> list[GraphEntity] | None:
-                    if not doc.abstract:
-                        return None
-                    async with semaphore:
-                        try:
-                            result = await ai_service.extract_graph_entities(
-                                title=doc.title or "",
-                                abstract=doc.abstract,
-                            )
-                            return result.entities
-                        except Exception as exc:
-                            logger.warning("ai_extraction_failed", doc_id=str(doc.id), error=str(exc))
-                            return None
-
-                tasks_list = [extract_entities(doc) for doc in docs]
-                results = await asyncio.gather(*tasks_list)
-                await ai_service.close()
-
-                # Build entity index
-                entity_index: dict[tuple[str, str], dict] = {}
-                doc_entity_map: dict[str, set[tuple[str, str]]] = defaultdict(set)
-
-                for doc_idx, doc in enumerate(docs):
-                    entities = results[doc_idx]
-                    if not entities:
-                        continue
-                    for ent in entities:
-                        key = (ent.name.lower().strip(), ent.entity_type.lower().strip())
-                        if key not in entity_index:
-                            entity_index[key] = {
-                                "name": ent.name.strip(),
-                                "entity_type": ent.entity_type.strip(),
-                                "docs": [],
-                                "evidence": [],
-                            }
-                        entity_index[key]["docs"].append(str(doc.id))
-                        entity_index[key]["evidence"].append(ent.evidence)
-                        doc_entity_map[str(doc.id)].add(key)
-
-                if not entity_index:
-                    run.status = "failed"
-                    run.error_message = "No se pudieron extraer entidades de ningún documento"
-                    run.finished_at = datetime.now(UTC)
-                    await db.flush()
-                    return
-
-                total_docs = len(docs)
-
-                # Create entity nodes
-                entity_node_map: dict[tuple[str, str], uuid.UUID] = {}
-                for key, info in entity_index.items():
-                    centrality = len(info["docs"]) / total_docs if total_docs > 0 else 0.0
-                    safe_name = info["name"].lower().replace(" ", "_").replace("/", "_")[:200]
-                    ext_id = f"entity_{info['entity_type']}_{safe_name}"
-
-                    node = GraphNode(
-                        run_id=run_id,
-                        external_node_id=ext_id,
-                        label=info["name"][:500],
-                        node_type=info["entity_type"][:50],
-                        community_id=None,
-                        centrality_score=round(centrality, 4),
-                        metadata_json={
-                            "evidence": info["evidence"][:5],
-                            "document_count": len(info["docs"]),
-                            "total_documents": total_docs,
-                        },
+        async def extract_entities(doc: Document) -> list[GraphEntity] | None:
+            if not doc.abstract:
+                return None
+            async with semaphore:
+                try:
+                    result = await ai_service.extract_graph_entities(
+                        title=doc.title or "",
+                        abstract=doc.abstract,
                     )
-                    db.add(node)
-                    await db.flush()
-                    await db.refresh(node)
-                    entity_node_map[key] = node.id
+                    return result.entities
+                except Exception as exc:
+                    logger.warning("ai_extraction_failed", doc_id=str(doc.id), error=str(exc))
+                    return None
 
-                # Build doc → DB id map for edges
-                doc_node_map: dict[str, uuid.UUID] = {}
-                doc_nodes_result = await db.execute(
-                    select(GraphNode).where(
-                        GraphNode.run_id == run_id,
-                        GraphNode.node_type == "paper",
-                    )
+        tasks_list = [extract_entities(doc) for doc in docs]
+        results = await asyncio.gather(*tasks_list)
+        await ai_service.close()
+
+        # 5. Build entity index
+        entity_index: dict[tuple[str, str], dict] = {}
+        doc_entity_map: dict[str, set[tuple[str, str]]] = defaultdict(set)
+
+        for doc_idx, doc in enumerate(docs):
+            entities = results[doc_idx]
+            if not entities:
+                continue
+            for ent in entities:
+                key = (ent.name.lower().strip(), ent.entity_type.lower().strip())
+                if key not in entity_index:
+                    entity_index[key] = {
+                        "name": ent.name.strip(),
+                        "entity_type": ent.entity_type.strip(),
+                        "docs": [],
+                        "evidence": [],
+                    }
+                entity_index[key]["docs"].append(str(doc.id))
+                entity_index[key]["evidence"].append(ent.evidence)
+                doc_entity_map[str(doc.id)].add(key)
+
+        if not entity_index:
+            run.status = "failed"
+            run.error_message = "No se pudieron extraer entidades de ningún documento"
+            run.finished_at = datetime.now(UTC)
+            await self.db.flush()
+            return GraphGenerateResponse(
+                message="No se encontraron entidades en los documentos",
+                run_id=run_id, status="failed",
+            )
+
+        total_docs = len(docs)
+
+        # 6. Create entity nodes
+        entity_node_map: dict[tuple[str, str], uuid.UUID] = {}
+        for key, info in entity_index.items():
+            centrality = len(info["docs"]) / total_docs if total_docs > 0 else 0.0
+            safe_name = info["name"].lower().replace(" ", "_").replace("/", "_")[:200]
+            ext_id = f"entity_{info['entity_type']}_{safe_name}"
+
+            node = GraphNode(
+                run_id=run_id,
+                external_node_id=ext_id,
+                label=info["name"][:500],
+                node_type=info["entity_type"][:50],
+                community_id=None,
+                centrality_score=round(centrality, 4),
+                metadata_json={
+                    "evidence": info["evidence"][:5],
+                    "document_count": len(info["docs"]),
+                    "total_documents": total_docs,
+                },
+            )
+            self.db.add(node)
+            await self.db.flush()
+            await self.db.refresh(node)
+            entity_node_map[key] = node.id
+
+        # 7. Build doc → DB id map for edge creation
+        doc_node_map: dict[str, uuid.UUID] = {}
+        doc_nodes_result = await self.db.execute(
+            select(GraphNode).where(
+                GraphNode.run_id == run_id,
+                GraphNode.node_type == "paper",
+            )
+        )
+        for node in doc_nodes_result.scalars().unique().all():
+            doc_id = node.external_node_id.replace("doc_", "")
+            doc_node_map[doc_id] = node.id
+
+        # 8. Create "mentions" edges
+        edges_imported = 0
+        for doc_id, entity_keys in doc_entity_map.items():
+            paper_id = doc_node_map.get(doc_id)
+            if paper_id is None:
+                continue
+            for key in entity_keys:
+                entity_id = entity_node_map.get(key)
+                if entity_id is None:
+                    continue
+                edge = GraphEdge(
+                    run_id=run_id,
+                    source_node_id=paper_id,
+                    target_node_id=entity_id,
+                    edge_type="mentions",
+                    weight=1.0,
+                    metadata_json={"doc_id": doc_id},
                 )
-                for node in doc_nodes_result.scalars().unique().all():
-                    doc_id = node.external_node_id.replace("doc_", "")
-                    doc_node_map[doc_id] = node.id
+                self.db.add(edge)
+                edges_imported += 1
 
-                # Create edges
-                edges_imported = 0
-                for doc_id, entity_keys in doc_entity_map.items():
-                    paper_id = doc_node_map.get(doc_id)
-                    if paper_id is None:
-                        continue
-                    for key in entity_keys:
-                        entity_id = entity_node_map.get(key)
-                        if entity_id is None:
-                            continue
+        # 9. Create "related_to" edges
+        entity_docs = {key: info["docs"] for key, info in entity_index.items()}
+        entity_keys_list = list(entity_index.keys())
+        for i in range(len(entity_keys_list)):
+            for j in range(i + 1, len(entity_keys_list)):
+                key_i = entity_keys_list[i]
+                key_j = entity_keys_list[j]
+                shared_docs = set(entity_docs[key_i]) & set(entity_docs[key_j])
+                if len(shared_docs) >= 2:
+                    source_id = entity_node_map.get(key_i)
+                    target_id = entity_node_map.get(key_j)
+                    if source_id and target_id:
                         edge = GraphEdge(
                             run_id=run_id,
-                            source_node_id=paper_id,
-                            target_node_id=entity_id,
-                            edge_type="mentions",
-                            weight=1.0,
-                            metadata_json={"doc_id": doc_id},
+                            source_node_id=source_id,
+                            target_node_id=target_id,
+                            edge_type="related_to",
+                            weight=float(len(shared_docs)),
+                            metadata_json={
+                                "shared_document_count": len(shared_docs),
+                                "shared_document_ids": list(shared_docs)[:10],
+                            },
                         )
-                        db.add(edge)
+                        self.db.add(edge)
                         edges_imported += 1
 
-                # related_to edges for co-occurrence >= 2
-                entity_docs = {key: info["docs"] for key, info in entity_index.items()}
-                entity_keys_list = list(entity_index.keys())
-                for i in range(len(entity_keys_list)):
-                    for j in range(i + 1, len(entity_keys_list)):
-                        key_i = entity_keys_list[i]
-                        key_j = entity_keys_list[j]
-                        shared_docs = set(entity_docs[key_i]) & set(entity_docs[key_j])
-                        if len(shared_docs) >= 2:
-                            source_id = entity_node_map.get(key_i)
-                            target_id = entity_node_map.get(key_j)
-                            if source_id and target_id:
-                                edge = GraphEdge(
-                                    run_id=run_id,
-                                    source_node_id=source_id,
-                                    target_node_id=target_id,
-                                    edge_type="related_to",
-                                    weight=float(len(shared_docs)),
-                                    metadata_json={
-                                        "shared_document_count": len(shared_docs),
-                                        "shared_document_ids": list(shared_docs)[:10],
-                                    },
-                                )
-                                db.add(edge)
-                                edges_imported += 1
+        # 10. Update run stats
+        run.status = "completed"
+        run.finished_at = datetime.now(UTC)
+        run.node_count = papers_imported + len(entity_node_map)
+        run.edge_count = edges_imported
+        run.graphify_version = "ai-extraction"
+        run.stats = {
+            "nodes_imported": run.node_count,
+            "edges_imported": run.edge_count,
+            "entity_count": len(entity_node_map),
+            "document_count": total_docs,
+            "papers_imported": papers_imported,
+            "extraction_method": "ai-entity-extraction",
+        }
 
-                run.status = "completed"
-                run.finished_at = datetime.now(UTC)
-                run.node_count = papers_imported + len(entity_node_map)
-                run.edge_count = edges_imported
-                run.graphify_version = "ai-extraction"
-                run.stats = {
-                    "nodes_imported": run.node_count,
-                    "edges_imported": run.edge_count,
-                    "entity_count": len(entity_node_map),
-                    "document_count": total_docs,
-                    "papers_imported": papers_imported,
-                    "extraction_method": "ai-entity-extraction",
-                }
+        await self.db.flush()
 
-                await db.commit()
-                logger.info("ai_graph_generation_completed",
-                    run_id=run_id, nodes=run.node_count, edges=run.edge_count, documents=total_docs)
+        logger.info("ai_graph_generation_completed",
+            run_id=run_id, nodes=run.node_count, edges=run.edge_count, documents=total_docs)
 
-            except Exception as exc:
-                logger.exception("graph_generation_background_failed", run_id=str(run_id), error=str(exc))
-                try:
-                    run = await db.get(GraphRun, run_id)
-                    if run:
-                        run.status = "failed"
-                        run.error_message = str(exc)[:500]
-                        run.finished_at = datetime.now(UTC)
-                        await db.commit()
-                except Exception:
-                    pass
+        return GraphGenerateResponse(
+            message="Grafo generado exitosamente mediante extracción por IA",
+            run_id=run_id,
+            status="completed",
+        )
 
-    async def _import_document_nodes_background(self, db: AsyncSession, run_id: uuid.UUID) -> int:
-        """Import source documents as 'paper' nodes for background processing."""
+    async def _import_document_nodes_sync(self, run_id: uuid.UUID) -> int:
+        """Import source documents as 'paper' nodes."""
         from app.models.document import Document
         from app.models.graph import GraphRun as GraphRunModel
         from sqlalchemy import select
 
-        run_obj = await db.get(GraphRunModel, run_id)
+        run_obj = await self.db.get(GraphRunModel, run_id)
         if run_obj is None:
             return 0
 
         project_id = run_obj.project_id
-        docs_result = await db.execute(
+        docs_result = await self.db.execute(
             select(Document).where(Document.project_id == project_id).where(Document.abstract.isnot(None))
         )
         documents = docs_result.scalars().all()
 
         imported = 0
         for doc in documents:
-            existing = await db.execute(
+            existing = await self.db.execute(
                 select(GraphNode).where(
                     (GraphNode.run_id == run_id) &
                     (GraphNode.external_node_id == f"doc_{doc.id}")
@@ -327,7 +295,7 @@ class GraphService:
                 centrality_score=None,
                 metadata_json=metadata,
             )
-            db.add(paper)
+            self.db.add(paper)
             imported += 1
 
         return imported
